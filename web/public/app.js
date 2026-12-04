@@ -34,9 +34,47 @@ function table(headings, rows) {
     el("tbody", {}, ...body)));
 }
 
-function metrics(title, entries) {
+const trialMetricHelp = {
+  "Source frames": "The total number of frames in the original stimulus video file. Replaying the video does not increase this number.",
+  "Scheduled observations": "The number of planned observations, one every 100 ms of video playback in each round. Every planned observation has a data row, including missing or failed estimates. Actual capture times are recorded separately.",
+  "Camera frames selected": "The number of scheduled observations for which a camera image was selected. A selected image can still produce no gaze estimate if face detection, image storage, or inference fails.",
+  "Missing gaze observations": "Scheduled observations with no successful gaze estimate. This includes unavailable camera frames, missing faces, storage failures, and inference failures. It equals scheduled observations minus gaze estimates captured.",
+  "Gaze estimates captured": "The number of successful gaze predictions recorded during this video, across all viewing rounds. It includes predictions later excluded from AOI analysis.",
+  "Valid": "Successful gaze predictions eligible for AOI analysis. At least 500 ms must have elapsed since this video's first playback began, and at least one AOI must be visible. A point outside all AOIs can still be valid.",
+  "Excluded": "Successful gaze predictions excluded from AOI analysis, usually during the initial 500 ms or when no AOI is visible. This count excludes missing gaze observations. Check Exclusion reason in the Excel export for each row.",
+  "Exact hits": "Valid gaze predictions inside at least one original area of interest (AOI) box, divided by all valid predictions. Overlapping boxes count as one hit per prediction. In free viewing, this measures where the participant looked; model accuracy is assessed separately during validation.",
+  "Tolerance hits": "Valid gaze predictions inside at least one expanded AOI box, divided by all valid predictions. Each box expands by 20% of its original width and height in total, or 10% per side, clipped to the video. Exact hits are included.",
+  "Mean distance": "The average distance, in pixels, from each valid gaze point to the nearest original AOI box. Points inside a box have a distance of zero. For points outside, the distance is to the nearest point on the box. Lower values mean gaze points were closer to the annotated regions.",
+  "Relative mean distance": "Mean distance divided by the diagonal length of the app's experiment viewport, multiplied by 100. A value of 1.78% means the average distance is 1.78% of that diagonal. This expresses distance relative to screen space for comparisons across devices.",
+  "Device": "The phone model reported by Android when this test was recorded.",
+  "Reported display": "The display width and height reported by Android, in pixels. The app's experiment viewport and the displayed video can occupy smaller areas.",
+};
+
+let metricHelpId = 0;
+function metrics(title, entries, explanations = {}) {
+  const rows = entries.map(([label, value]) => {
+    const description = explanations[label];
+    const term = el("dt", {});
+    const row = el("div", {class: "metric-row"}, term, el("dd", {}, value));
+    if (!description) {
+      term.textContent = label;
+      return row;
+    }
+    const id = "metric-help-" + ++metricHelpId;
+    const detail = el("dd", {id, class: "metric-description", hidden: ""}, description);
+    const button = el("button", {type: "button", class: "metric-help",
+      "aria-expanded": "false", "aria-controls": id},
+      label, el("span", {class: "metric-help-icon", "aria-hidden": "true"}, "?"));
+    button.addEventListener("click", () => {
+      detail.hidden = !detail.hidden;
+      button.setAttribute("aria-expanded", String(!detail.hidden));
+    });
+    term.append(button);
+    row.append(detail);
+    return row;
+  });
   return el("section", {class: "panel"}, el("h2", {}, title),
-    el("dl", {}, ...entries.flatMap(([label, value]) => [el("dt", {}, label), el("dd", {}, value)])));
+    el("dl", {class: "metric-list"}, ...rows));
 }
 
 function downloadLinks(base, allTests = false) {
@@ -379,7 +417,7 @@ function trialDetail(bundle, trial) {
     ...(replay.manual ? [el("p", {class: "muted"}, "Gaze overlays show only the current round. Replay ends where the participant swiped.")] : []),
     el("div", {class: "replay"}, el("div", {class: "panel"}, stage,
       el("div", {class: "playback"}, play, timeline), time, controls),
-      el("div", {}, metrics("Trial results", results))));
+      el("div", {}, metrics("Trial results", results, trialMetricHelp))));
 
   const ctx = canvas.getContext("2d");
   function draw() {

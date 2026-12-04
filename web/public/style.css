@@ -82,3 +82,13 @@ dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
 button.danger-fill { background: #a12c22; border-color: #a12c22; }
 .delete-confirm { margin-top: 14px; border-top: 1px solid var(--border); padding-top: 12px; }
 .deleted-tests { margin-top: 20px; }
+
+.metric-list { display: block; }
+.metric-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 10px; align-items: baseline; margin-bottom: 10px; }
+.metric-row:last-child { margin-bottom: 0; }
+.metric-help { display: inline-flex; align-items: center; gap: 7px; padding: 0; min-height: 32px; border: 0; border-radius: 2px; background: transparent; color: inherit; text-align: left; line-height: inherit; }
+.metric-help:hover { color: var(--accent); text-decoration: underline; text-decoration-style: dotted; text-underline-offset: 3px; }
+.metric-help:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.metric-help-icon { flex: 0 0 auto; width: 17px; height: 17px; border: 1px solid currentColor; border-radius: 50%; font-size: 12px; line-height: 15px; text-align: center; color: var(--accent); }
+.metric-description { grid-column: 1 / -1; text-align: left; color: var(--muted); font-size: 14px; line-height: 1.55; padding: 8px 10px; background: #f2f5f7; border-left: 2px solid var(--accent); }
+.metric-description[hidden] { display: none; }
