@@ -37,7 +37,7 @@ export function replaySamples(samples, trialId) {
     if (sample.trialId !== trialId || !sample.scored) continue;
     const pass = sample.playbackPass ?? 1;
     if (!passes.has(pass)) passes.set(pass, []);
-    passes.get(pass).push(sample);
+    passes.get(pass).push({...sample, videoTimeMs: sample.captureVideoTimeMs ?? sample.videoTimeMs});
   }
   for (const points of passes.values()) points.sort((a, b) => a.videoTimeMs - b.videoTimeMs);
   return passes;

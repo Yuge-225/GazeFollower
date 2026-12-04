@@ -111,3 +111,32 @@ trial also records the swipe cutoff separately.
 python3 -m unittest discover -s web -p 'test_*.py'
 node --check web/public/app.js
 ```
+
+## Research export format
+
+New Android tests record one planned observation every 100 ms of video time in
+each playback round. Missing camera frames, missing faces, inference failures,
+and excluded observations remain explicit rows. Queued lossless camera images
+are processed locally and removed after inference; only stimuli and numerical
+results are uploaded. The app waits for queued work before saving final results.
+
+Both phone and website export one plain Excel workbook with exactly three sheets:
+Gaze Samples, AOI Boxes, and Validation Samples. All sheets share the full Test ID.
+Gaze Samples and AOI Boxes additionally share Sample ID. Validation has independent
+sample IDs and a Validation point index. Headers are shared in
+export-schema/columns.json. The JSON download includes the same tables plus
+original timestamps, device geometry, summary measurements, and annotation history.
+
+Gaze coordinates are -1 for missing estimates. Always check Inference status
+before reading coordinates. Visible AOI geometry survives gaze loss.
+NO_VISIBLE_AOI marks unavailable annotations, while NO_GAZE_ESTIMATE marks an
+unknown hit result. Original and tolerance boxes include viewport pixels and
+video-relative edges. Entry/exit times refer to visits to the original box;
+TRACKING_GAP ends an observed visit when gaze is lost. Multiple hits are exported
+as label arrays, and the smallest matching original box supplies the single
+geometry and visit columns. All box tracks remain available in AOI Boxes.
+
+Planned video time and actual capture elapsed time are distinct. Sensor timestamps
+are used where the camera reports the REALTIME clock, otherwise analyzer-arrival
+time is recorded with an explicit time-basis flag. Historical tests keep their
+original irregular rows; missing past observations are not reconstructed.

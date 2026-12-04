@@ -21,6 +21,7 @@ from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from research_export import COLUMNS, research_tables
 from spreadsheet import workbook
 
 HASH = re.compile(r"[a-f0-9]{64}")
@@ -143,11 +144,29 @@ def prepare_bundle(body, assets):
                 trial["meanDistanceViewportDiagonalPct"] = 100 * trial["meanDistancePx"] / diagonal
     legacy = "legacyGazeCsv" in body
     samples = list(legacy_samples(body["legacyGazeCsv"], trials)) if legacy else items(body, "samples")
+    fixed = summary.get("schemaVersion", 1) >= 2
+    if fixed and summary.get("samplingIntervalMs") != 100:
+        raise ValueError("Expected a 100 ms sampling interval.")
+    seen_samples = set()
     by_index = {trial["trialIndex"]: trial for trial in trials}
     for sample in samples:
         trial = by_index[sample["trialIndex"]]
         if sample["videoId"] != trial["videoId"]:
             raise ValueError("A gaze sample does not match its trial.")
+        if fixed:
+            status = sample.get("inferenceStatus")
+            if status not in ("SUCCESS", "NO_FACE", "INFERENCE_FAILED", "NO_CAMERA_FRAME", "FRAME_STORAGE_FAILED"):
+                raise ValueError("Upload only after every sample has finished processing.")
+            sid = sample.get("sampleId")
+            if not isinstance(sid, str) or summary["sessionId"] not in sid or sid in seen_samples:
+                raise ValueError("Sample IDs must be unique and include the full test ID.")
+            seen_samples.add(sid)
+            if not isinstance(sample.get("videoTimeMs"), int) or sample["videoTimeMs"] % 100:
+                raise ValueError("Expected fixed 100 ms sample timestamps.")
+            if sample.get("scored") and status != "SUCCESS":
+                raise ValueError("Failed gaze estimates cannot be scored.")
+            if not isinstance(sample.get("aoiBoxes"), list):
+                raise ValueError("Each sampling row must include all configured AOI boxes.")
         sample["trialId"] = trial["trialId"]
         geometry = trial.get("geometry")
         if geometry and sample.get("distancePx") is not None:
@@ -155,7 +174,7 @@ def prepare_bundle(body, assets):
             if diagonal:
                 sample["distanceViewportDiagonalPct"] = 100 * sample["distancePx"] / diagonal
     return {
-        "schemaVersion": 1, "sampleCoverage": "scored_only" if legacy else "all_captured",
+        "schemaVersion": 2, "sampleCoverage": "fixed_100ms" if fixed else "scored_only" if legacy else "all_captured",
         "summary": summary, "samples": samples, "boxes": list(geometry_boxes(summary)),
     }
 
@@ -174,61 +193,11 @@ def flatten(data, prefix=""):
 
 
 def test_workbook(bundles):
-    tables = {
-        "Tests": (["Test ID", "Participant", "Completed UTC", "experimentName", "experimentVersion", "presentationMode"], []),
-        "Trials": (["Test ID", "Trial", "videoName"], []),
-        "Gaze Samples": (["Test ID", "Trial", "videoTimeMs"], []),
-        "AOI Boxes": (["Test ID", "Trial", "label", "boxId", "startMs", "endMs"], []),
-        "Attention": (["Test ID", "Trial", "labelName"], []),
-        "Validation Samples": (["Test ID"], []),
-    }
-    ids = [bundle["summary"]["sessionId"].replace("-", "") for bundle in bundles]
-
-    def add(sheet, values):
-        tables[sheet][1].append(flatten(values))
-
-    def detail(record):
-        return {key: value for key, value in record.items()
-                if key not in ("trialId", "trialIndex", "videoId", "assetHash")}
-
-    for bundle, uid in zip(bundles, ids):
-        summary = bundle["summary"]
-        # Keep the full ID once so a row still traces back to the stored session.
-        length = next(length for length in range(8, 33)
-                      if sum(other.startswith(uid[:length]) for other in ids) == 1)
-        test = {"Test ID": uid[:length]}
-        validation = summary.get("validation") or {}
-        research = summary.get("research") or {}
-        add("Tests", {
-            **test, "Participant": summary["participantCode"],
-            "Completed UTC": datetime.fromtimestamp(summary["completedAtMs"] / 1000, timezone.utc),
-            "experimentName": summary.get("experimentName"), "experimentVersion": summary["experimentVersion"],
-            "presentationMode": summary["presentationMode"],
-            "playbackMode": summary.get("playbackMode") or summary["presentationMode"],
-            "trials": len(summary["trials"]),
-            "sampleCoverage": bundle.get("sampleCoverage"),
-            **({"testName": research["name"]} if research.get("name") else {}),
-            **({"researchNotes": research["notes"]} if research.get("notes") else {}),
-            "validation": {key: value for key, value in validation.items() if key != "samples"},
-            "sessionId": summary["sessionId"],
-        })
-        for trial in summary["trials"]:
-            trial_key = {**test, "Trial": trial["trialIndex"]}
-            trial_fields = detail(trial)
-            trial_fields.pop("attentionByLabel", None)
-            add("Trials", {**trial_key, **trial_fields})
-            for label in trial.get("attentionByLabel", []):
-                add("Attention", {**trial_key, **label})
-        for sample in bundle["samples"]:
-            add("Gaze Samples", {**test, "Trial": sample["trialIndex"], **detail(sample)})
-        for box in bundle["boxes"]:
-            add("AOI Boxes", {**test, "Trial": box["trialIndex"], **detail(box)})
-        for sample in validation.get("samples", []):
-            add("Validation Samples", {**test, **sample})
-    return workbook([
-        (name, list(dict.fromkeys([*columns, *(field for row in rows for field in row)])), rows)
-        for name, (columns, rows) in tables.items()
-    ])
+    rows = {name: [] for name in COLUMNS}
+    for bundle in bundles:
+        for name, records in research_tables(bundle).items():
+            rows[name].extend(records)
+    return workbook([(name, columns, rows[name]) for name, columns in COLUMNS.items()])
 
 
 def session_filename(summary):
@@ -587,6 +556,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
             data = csv_zip(bundles[0])
             kind = "application/zip"
         else:
+            if "summary" in payload:
+                payload = {**payload, "tables": research_tables(payload)}
+            elif "tests" in payload:
+                payload = {**payload, "schemaVersion": 2,
+                           "tests": [{**bundle, "tables": research_tables(bundle)} for bundle in payload["tests"]]}
             data = self.json_bytes(payload)
             kind = "application/json"
         return self.respond(200, data, kind, {"Content-Disposition": f'attachment; filename="{filename}.{extension}"'})

@@ -532,6 +532,7 @@ class RunResultActivity : VersionUiActivity() {
                 }
             }, row(9))
         }
+        content.addView(com.gazefollower.mobile.experiment.ResearchExport.button(this, sessionId), row(8))
         content.addView(com.gazefollower.mobile.experiment.SessionUpload.button(this, sessionId), row(8))
         content.addView(action("Back") { finish() }, row(height = 46))
         show(content)

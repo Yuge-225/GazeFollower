@@ -353,6 +353,7 @@ object SessionUpload {
         progress("Saving test results…", null)
         val captured = directory.resolve("captured_samples.json")
         val answer = request(uri, "/api/sessions", credential, JSONObject().apply {
+            put("schemaVersion", summary.optInt("schemaVersion", 1))
             put("summary", summary)
             if (captured.exists()) put("samples", JSONArray(captured.readText()))
             else put("legacyGazeCsv", directory.resolve("gaze_samples.csv").readText())

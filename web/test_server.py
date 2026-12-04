@@ -199,7 +199,7 @@ class DashboardIntegrationTest(unittest.TestCase):
         self.assertIsNone(exported["boxes"][0]["exactPx"])
         self.assertEqual(1, exported["summary"]["trials"][0]["excludedGazeSamples"])
 
-    def test_participant_export_keeps_all_their_tests_and_uses_short_join_keys(self):
+    def test_participant_export_keeps_all_tests_in_three_linked_sheets(self):
         self.assertEqual(201, self.request("/api/assets/" + HASH, "PUT", VIDEO)[0])
         session_ids = [SESSION[:-1] + suffix for suffix in "1234"]
         for position, (participant, version, session_id) in enumerate(
@@ -233,18 +233,19 @@ class DashboardIntegrationTest(unittest.TestCase):
             def strings(row):
                 return [cell.findtext("s:is/s:t", namespaces=ns) for cell in row.values()]
 
-            tests, trials, gaze = sheet(1), sheet(2), sheet(3)
-            test_keys = [strings(row)[0] for row in tests[1:]]
-            self.assertEqual(2, len(set(test_keys)))
-            self.assertEqual(test_keys, [strings(row)[0] for row in trials[1:]])
-            self.assertEqual(["Test ID", "Trial", "Video time (ms)"], strings(gaze[0])[:3])
-            self.assertNotIn("Participant", strings(gaze[0]))
-            self.assertNotIn("Trial ID", strings(gaze[0]))
-            self.assertEqual([key for key in test_keys for _ in range(2)], [strings(row)[0] for row in gaze[1:]])
-            self.assertEqual("=Literal label", trials[1]["C2"].findtext("s:is/s:t", namespaces=ns))
-            self.assertEqual(["Tests", "Trials", "Gaze Samples", "AOI Boxes", "Attention", "Validation Samples"],
+            gaze, boxes, validation = sheet(1), sheet(2), sheet(3)
+            self.assertEqual(["Participant", "Test ID", "Sample ID", "Version"], strings(gaze[0])[:4])
+            self.assertEqual(session_ids[:2], list(dict.fromkeys(strings(row)[1] for row in gaze[1:])))
+            self.assertEqual(4, len(gaze) - 1)
+            self.assertEqual(4, len({strings(row)[2] for row in gaze[1:]}))
+            gaze_ids = {strings(row)[2] for row in gaze[1:]}
+            self.assertTrue(all(strings(row)[2] in gaze_ids for row in boxes[1:]))
+            self.assertIn("Validation point index", strings(validation[0]))
+            self.assertEqual(["Gaze Samples", "AOI Boxes", "Validation Samples"],
                              [sheet.attrib["name"] for sheet in ElementTree.fromstring(
                                  archive.read("xl/workbook.xml")).findall(".//s:sheet", ns)])
+            styles = ElementTree.fromstring(archive.read("xl/styles.xml"))
+            self.assertTrue(all(x.attrib["fillId"] == "0" for x in styles.findall("s:cellXfs/s:xf", ns)))
 
         single = "/api/sessions/" + session_ids[0] + "/export.json"
         status, headers, data = self.request(single)

@@ -85,6 +85,9 @@ class GazeCalibrationView(context: Context) : View(context) {
     private var validationPassed = false
 
     @Synchronized
+    fun predictVideoFeatures(features: FloatArray): FloatArray? = model?.predict(features)
+
+    @Synchronized
     fun onGaze(result: GazeInferenceResult) {
         when (stage) {
             Stage.CALIBRATION -> collect(result.features)

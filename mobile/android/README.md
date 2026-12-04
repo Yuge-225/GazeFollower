@@ -199,3 +199,9 @@ Sign in to the web dashboard and use **Pair a phone** to generate a code. In And
 - RGB-camera gaze estimation is sensitive to lighting, head movement, viewing distance, and camera position.
 - Real-time inference does not necessarily process every front-camera frame.
 - Result heatmaps and metrics are research outputs, not clinical measurements.
+
+New fixed-sampling tests show **Processing saved frames** after playback when
+inference is still queued. Once processing finishes, **Export Excel** shares a
+plain workbook containing Gaze Samples, AOI Boxes, and Validation Samples.
+The website accepts the same schema. See the [research export contract](../../web/README.md#research-export-format)
+for timing, missing-data statuses, identifiers, and legacy-data behavior.

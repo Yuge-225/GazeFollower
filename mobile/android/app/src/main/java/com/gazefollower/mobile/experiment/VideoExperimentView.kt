@@ -6,6 +6,7 @@ import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
+import android.os.SystemClock
 import android.os.Looper
 import android.util.DisplayMetrics
 import android.view.WindowManager
@@ -84,6 +85,26 @@ class VideoExperimentView(context: Context) : FrameLayout(context) {
     private var sessionId = ""
     private var presentationMode = MODE_READY
     private var startedAtMs = 0L
+    private var processingPending = 0
+    private var nextSampleMs = 0L
+    private var finishing = false
+    private var disposed = false
+    private var progressLabel: TextView? = null
+    private var nextOrdinal = 0
+    data class CaptureTicket(
+        val row: JSONObject, val resultIndex: Int, val bounds: RectF,
+        val viewportWidth: Int, val viewportHeight: Int,
+    )
+    private val waitingSamples = mutableListOf<CaptureTicket>()
+    private val samplingTick = object : Runnable {
+        override fun run() {
+            if (collecting) {
+                createDueSamples()
+                handler.postDelayed(this, 16L)
+            }
+        }
+    }
+
     private var detailReplay: TrialReplay? = null
 
     init {
@@ -109,87 +130,231 @@ class VideoExperimentView(context: Context) : FrameLayout(context) {
         showInstruction()
     }
 
-    fun onGaze(normalizedX: Float, normalizedY: Float) {
-        post {
-            if (!collecting) return@post
-            val exp = experiment ?: return@post
-            val video = exp.videos.getOrNull(trialIndex) ?: return@post
-            val player = videoView ?: return@post
-            val result = results.lastOrNull() ?: return@post
-            result.capturedGazeSamples += 1
-            val position = player.currentPosition.toLong().coerceAtLeast(0L)
-            val trialTime = result.completedPlaybackMs + position
-            val pass = result.completedLoops + 1
-            val bounds = videoContentBounds(video)
-            val gazeX = normalizedX * width
-            val gazeY = normalizedY * height
-            if (result.geometry == null) result.geometry = captureGeometry(bounds)
-            val captured = JSONObject().apply {
-                put("videoId", video.id)
-                put("trialIndex", results.size)
-                put("videoTimeMs", position)
-                put("trialTimeMs", trialTime)
-                put("playbackPass", pass)
-                if (gazeX.isFinite() && gazeY.isFinite()) {
-                    put("gazeXPx", gazeX.toDouble())
-                    put("gazeYPx", gazeY.toDouble())
-                    put("gazeXVideo", ((gazeX - bounds.left) / bounds.width()).toDouble().takeIf { it.isFinite() })
-                    put("gazeYVideo", ((gazeY - bounds.top) / bounds.height()).toDouble().takeIf { it.isFinite() })
-                }
-                put("scored", false)
-            }
-            capturedSamples.put(captured)
-            if (trialTime < SCORING_DELAY_MS) {
-                captured.put("excludedReason", "START_DELAY")
-                return@post
-            }
-            val activeAois = video.activeAoisAt(position)
-            if (activeAois.isEmpty()) {
-                captured.put("excludedReason", "NO_VISIBLE_AOI")
-                return@post
-            }
-            val videoX = ((gazeX - bounds.left) / bounds.width()).coerceIn(0f, 1f)
-            val videoY = ((gazeY - bounds.top) / bounds.height()).coerceIn(0f, 1f)
-            val strictRegions = activeAois.map { (target, roi) -> target to mapRoi(roi, bounds) }
-            val tolerantRegions = activeAois.map { (target, roi) -> target to mapRoi(roi.expanded(0.20f), bounds) }
-            val strictHit = strictRegions.any { (_, region) -> region.contains(gazeX, gazeY) }
-            val tolerantHit = tolerantRegions.any { (_, region) -> region.contains(gazeX, gazeY) }
-            val distance = strictRegions.minOf { (_, region) ->
-                val dx = when {
-                    gazeX < region.left -> region.left - gazeX
-                    gazeX > region.right -> gazeX - region.right
-                    else -> 0f
-                }
-                val dy = when {
-                    gazeY < region.top -> region.top - gazeY
-                    gazeY > region.bottom -> gazeY - region.bottom
-                    else -> 0f
-                }
-                hypot(dx, dy)
-            }
-            val assignedLabelId = strictRegions
-                .filter { (_, region) -> region.contains(gazeX, gazeY) }
-                .minByOrNull { (_, region) -> region.width() * region.height() }
-                ?.first
-                ?: OUTSIDE_LABEL_ID
-            val matchedAois = if (assignedLabelId == OUTSIDE_LABEL_ID) {
-                "Outside AOIs"
-            } else {
-                exp.labels.firstOrNull { it.id == assignedLabelId }?.name ?: assignedLabelId
-            }
-            result.validSamples += 1
-            if (strictHit) result.strictHits += 1
-            if (tolerantHit) result.tolerantHits += 1
-            result.distanceSum += distance
-            result.attentionCounts[assignedLabelId] = (result.attentionCounts[assignedLabelId] ?: 0) + 1
-            samples += Sample(video.id, position, trialTime, pass, gazeX, gazeY, videoX, videoY, strictHit, tolerantHit, distance, matchedAois, assignedLabelId)
-            captured.put("scored", true)
-            captured.put("strictHit", strictHit)
-            captured.put("tolerantHit", tolerantHit)
-            captured.put("distancePx", distance.toDouble().takeIf { it.isFinite() })
-            captured.put("assignedLabelId", assignedLabelId)
-            captured.put("assignedLabel", matchedAois)
+    private fun beginSampling() {
+        handler.removeCallbacks(samplingTick)
+        createDueSamples()
+        handler.post(samplingTick)
+    }
+
+    private fun frameBoxes(video: ExperimentVideo, position: Long, bounds: RectF): JSONArray {
+        val exp = experiment ?: return JSONArray()
+        val tracks = listOf(Triple("primary", video.labelId, video.roiAt(position))) +
+            video.additionalAois.map { Triple(it.id, it.labelId, it.roiAt(position)) }
+        fun coords(roi: NormalizedRoi, pixels: Boolean) = JSONObject().apply {
+            val rect = if (pixels) mapRoi(roi, bounds) else RectF(roi.left, roi.top, roi.right, roi.bottom)
+            put("left", rect.left.toDouble()); put("top", rect.top.toDouble())
+            put("right", rect.right.toDouble()); put("bottom", rect.bottom.toDouble())
         }
+        return JSONArray().apply {
+            tracks.forEach { (id, labelId, roi) ->
+                put(JSONObject().apply {
+                    put("boxId", id); put("labelId", labelId)
+                    put("label", exp.labels.firstOrNull { it.id == labelId }?.name ?: labelId)
+                    put("visible", roi != null)
+                    if (roi != null) {
+                        put("exactVideo", coords(roi, false)); put("exactPx", coords(roi, true))
+                        put("tolerantVideo", coords(roi.expanded(.20f), false))
+                        put("tolerantPx", coords(roi.expanded(.20f), true))
+                    }
+                })
+            }
+        }
+    }
+
+    private fun createDueSamples(elapsedOverride: Long? = null) {
+        if (!collecting && elapsedOverride == null) return
+        val result = results.lastOrNull() ?: return
+        val position = videoView?.currentPosition?.toLong() ?: return
+        val elapsed = elapsedOverride ?: (result.completedPlaybackMs + position)
+        val bounds = videoContentBounds(result.video)
+        while (nextSampleMs <= elapsed) {
+            val planned = nextSampleMs
+            nextSampleMs += 100L
+            if (planned < result.completedPlaybackMs || planned - result.completedPlaybackMs >= result.video.durationMs) continue
+            nextOrdinal++
+            val row = JSONObject().apply {
+                put("sampleId", "%s_Stimulus%02d_round%02d_%s_%06d".format(
+                    participantCode, results.size, result.completedLoops + 1, sessionId, nextOrdinal))
+                put("videoId", result.video.id); put("trialIndex", results.size)
+                put("videoTimeMs", planned - result.completedPlaybackMs)
+                put("trialTimeMs", planned); put("playbackPass", result.completedLoops + 1)
+                put("inferenceStatus", "AWAITING_FRAME"); put("scored", false)
+                put("aoiBoxes", frameBoxes(result.video, planned - result.completedPlaybackMs, bounds))
+                put("gazeXPx", -1); put("gazeYPx", -1); put("gazeXVideo", -1); put("gazeYVideo", -1)
+            }
+            capturedSamples.put(row)
+            result.capturedGazeSamples++
+            waitingSamples.add(CaptureTicket(row, results.lastIndex, RectF(bounds), width, height))
+        }
+    }
+
+    /** Called on the UI thread, before camera work is queued. */
+    fun claimCameraFrame(captureNs: Long, basis: String): CaptureTicket? {
+        if (!collecting || disposed) return null
+        createDueSamples()
+        val result = results.lastOrNull() ?: return null
+        val position = videoView?.currentPosition?.toLong() ?: return null
+        val delayMs = ((SystemClock.elapsedRealtimeNanos() - captureNs) / 1_000_000L).coerceAtLeast(0)
+        val actualVideoMs = position - delayMs
+        if (actualVideoMs < 0) return null
+        val elapsed = result.completedPlaybackMs + actualVideoMs
+        val iterator = waitingSamples.iterator()
+        while (iterator.hasNext()) {
+            val ticket = iterator.next()
+            val planned = ticket.row.getLong("trialTimeMs")
+            if (ticket.resultIndex != results.lastIndex || elapsed >= planned + 100L) {
+                iterator.remove()
+                finishRecord(ticket, "NO_CAMERA_FRAME", null)
+                continue
+            }
+            if (elapsed < planned) return null
+            iterator.remove()
+            ticket.row.put("captureElapsedMs", elapsed)
+            ticket.row.put("captureVideoTimeMs", actualVideoMs)
+            ticket.row.put("captureTimestampNs", captureNs)
+            ticket.row.put("captureTimeBasis", basis)
+            ticket.row.put("aoiBoxes", frameBoxes(result.video, actualVideoMs, ticket.bounds))
+            ticket.row.put("inferenceStatus", "QUEUED")
+            processingPending++
+            return ticket
+        }
+        return null
+    }
+
+    fun completeCameraFrame(ticket: CaptureTicket, status: String, prediction: FloatArray?) {
+        post {
+            if (disposed) return@post
+            ticket.row.put("inferenceCompletedAtElapsedNs", SystemClock.elapsedRealtimeNanos())
+            finishRecord(ticket, status, prediction)
+            processingPending--
+            progressLabel?.text = "Processing saved frames… $processingPending remaining"
+            if (finishing && processingPending == 0) finishProcessing()
+        }
+    }
+
+    private fun closeWaitingSamples() {
+        handler.removeCallbacks(samplingTick)
+        val pending = waitingSamples.toList()
+        waitingSamples.clear()
+        pending.forEach { finishRecord(it, "NO_CAMERA_FRAME", null) }
+    }
+
+    private fun finishRecord(ticket: CaptureTicket, status: String, prediction: FloatArray?) {
+        val captured = ticket.row
+        val result = results[ticket.resultIndex]
+        val video = result.video
+        val bounds = ticket.bounds
+        val exp = experiment ?: return
+        val position = captured.optLong("captureVideoTimeMs", captured.getLong("videoTimeMs"))
+        val trialTime = captured.optLong("captureElapsedMs", captured.getLong("trialTimeMs"))
+        val pass = captured.getInt("playbackPass")
+        val success = status == "SUCCESS" && prediction != null && prediction.all { it.isFinite() }
+        val finalStatus = if (status == "SUCCESS" && !success) "INFERENCE_FAILED" else status
+        captured.put("inferenceStatus", finalStatus)
+        val gazeX = if (success) prediction!![0] * ticket.viewportWidth else -1f
+        val gazeY = if (success) prediction!![1] * ticket.viewportHeight else -1f
+        if (success) {
+            captured.put("gazeXPx", gazeX.toDouble()); captured.put("gazeYPx", gazeY.toDouble())
+            captured.put("gazeXVideo", ((gazeX - bounds.left) / bounds.width()).toDouble())
+            captured.put("gazeYVideo", ((gazeY - bounds.top) / bounds.height()).toDouble())
+        }
+        val activeAois = video.activeAoisAt(position)
+        val reasons = mutableListOf<String>()
+        if (trialTime < SCORING_DELAY_MS) reasons += "START_DELAY"
+        if (activeAois.isEmpty()) reasons += "NO_VISIBLE_AOI"
+        if (!success) reasons += finalStatus
+        val boxes = captured.getJSONArray("aoiBoxes")
+        for (i in 0 until boxes.length()) {
+            val box = boxes.getJSONObject(i)
+            fun contains(key: String): Boolean {
+                val r = box.optJSONObject(key) ?: return false
+                return success && gazeX >= r.getDouble("left") && gazeX < r.getDouble("right") &&
+                    gazeY >= r.getDouble("top") && gazeY < r.getDouble("bottom")
+            }
+            box.put("strictHit", contains("exactPx")); box.put("tolerantHit", contains("tolerantPx"))
+        }
+        if (reasons.isNotEmpty()) {
+            captured.put("excludedReason", reasons.joinToString(";"))
+            return
+        }
+        val videoX = (gazeX - bounds.left) / bounds.width()
+        val videoY = (gazeY - bounds.top) / bounds.height()
+        val strictRegions = activeAois.map { (target, roi) -> target to mapRoi(roi, bounds) }
+        val tolerantRegions = activeAois.map { (target, roi) -> target to mapRoi(roi.expanded(0.20f), bounds) }
+        val strictHit = strictRegions.any { (_, region) -> region.contains(gazeX, gazeY) }
+        val tolerantHit = tolerantRegions.any { (_, region) -> region.contains(gazeX, gazeY) }
+        val distance = strictRegions.minOf { (_, region) ->
+            val dx = when {
+                gazeX < region.left -> region.left - gazeX
+                gazeX > region.right -> gazeX - region.right
+                else -> 0f
+            }
+            val dy = when {
+                gazeY < region.top -> region.top - gazeY
+                gazeY > region.bottom -> gazeY - region.bottom
+                else -> 0f
+            }
+            hypot(dx, dy)
+        }
+        val assignedLabelId = strictRegions
+            .filter { (_, region) -> region.contains(gazeX, gazeY) }
+            .minByOrNull { (_, region) -> region.width() * region.height() }
+            ?.first
+            ?: OUTSIDE_LABEL_ID
+        val matchedAois = if (assignedLabelId == OUTSIDE_LABEL_ID) {
+            "Outside AOIs"
+        } else {
+            exp.labels.firstOrNull { it.id == assignedLabelId }?.name ?: assignedLabelId
+        }
+        result.validSamples += 1
+        if (strictHit) result.strictHits += 1
+        if (tolerantHit) result.tolerantHits += 1
+        result.distanceSum += distance
+        result.attentionCounts[assignedLabelId] = (result.attentionCounts[assignedLabelId] ?: 0) + 1
+        samples += Sample(video.id, position, trialTime, pass, gazeX, gazeY, videoX, videoY, strictHit, tolerantHit, distance, matchedAois, assignedLabelId)
+        captured.put("scored", true)
+        captured.put("strictHit", strictHit)
+        captured.put("tolerantHit", tolerantHit)
+        captured.put("distancePx", distance.toDouble().takeIf { it.isFinite() })
+        captured.put("assignedLabelId", assignedLabelId)
+        captured.put("assignedLabel", matchedAois)
+    }
+
+    private fun finishProcessing() {
+        // Inference callbacks may complete in a different order from acquisition.
+        val ordered = (0 until capturedSamples.length()).map { capturedSamples.getJSONObject(it) }
+            .sortedWith(compareBy<JSONObject> { it.getInt("trialIndex") }.thenBy { it.getLong("trialTimeMs") })
+        capturedSamples = JSONArray(ordered)
+        samples.sortWith(compareBy<Sample> { it.videoId }.thenBy { it.trialTimeMs })
+        finishing = true
+        removeAllViews()
+        addView(LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            addView(ProgressBar(context))
+            addView(label("Preparing Excel results…", 20f, true), params(16))
+        }, LayoutParams(-1, -1))
+        Thread {
+            val saved = runCatching { saveSession() }
+            post {
+                if (!disposed) {
+                    finishing = false
+                    progressLabel = null
+                    saved.onSuccess { showDashboard(save = false) }.onFailure {
+                        removeAllViews()
+                        addView(label("Could not save results. Free storage and retry.", 20f, true), params(16))
+                        addView(button("Retry saving") { finishProcessing() }, params(16))
+                    }
+                }
+            }
+        }.start()
+    }
+
+    override fun onDetachedFromWindow() {
+        disposed = true
+        handler.removeCallbacksAndMessages(null)
+        videoView?.stopPlayback()
+        super.onDetachedFromWindow()
     }
 
     private fun showInstruction() {
@@ -197,7 +362,21 @@ class VideoExperimentView(context: Context) : FrameLayout(context) {
         collecting = false
         removeAllViews()
         val exp = experiment ?: return
-        val video = exp.videos.getOrNull(trialIndex) ?: return showDashboard()
+        val video = exp.videos.getOrNull(trialIndex) ?: run {
+            closeWaitingSamples()
+            if (processingPending == 0) finishProcessing() else {
+                finishing = true
+                val loading = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER
+                    addView(ProgressBar(context))
+                    progressLabel = label("Processing saved frames… $processingPending remaining", 20f, true)
+                    addView(progressLabel, params(20))
+                }
+                addView(loading, LayoutParams(-1, -1))
+            }
+            return
+        }
         if (presentationMode == MODE_AUTOPLAY || (presentationMode != MODE_READY && trialIndex > 0)) {
             playVideo(video)
             return
@@ -245,15 +424,21 @@ class VideoExperimentView(context: Context) : FrameLayout(context) {
                         result.seekingToStart = false
                         start()
                         collecting = true
+                        nextSampleMs = result.completedPlaybackMs
+                        beginSampling()
                     }
                 }
                 result.geometry = captureGeometry(videoContentBounds(video))
                 collecting = true
+                nextSampleMs = 0L
                 start()
+                beginSampling()
             }
             setOnCompletionListener {
                 if (videoView !== this || !collecting) return@setOnCompletionListener
                 if (presentationMode == MODE_MANUAL_SCROLL) {
+                    createDueSamples(result.completedPlaybackMs + duration - 1)
+                    closeWaitingSamples()
                     collecting = false
                     result.completedLoops += 1
                     result.completedPlaybackMs += duration.toLong().takeIf { it > 0 } ?: video.durationMs
@@ -336,11 +521,13 @@ class VideoExperimentView(context: Context) : FrameLayout(context) {
             result.finalVideoTimeMs = if (swiped || result.playbackFailed) {
                 cutoffMs ?: player?.currentPosition?.toLong()?.coerceAtLeast(0L) ?: 0L
             } else {
-                result.video.durationMs
+                player?.duration?.toLong()?.takeIf { it > 0 } ?: result.video.durationMs
             }
+            createDueSamples(result.completedPlaybackMs + result.finalVideoTimeMs - 1)
             result.presentedDurationMs = result.completedPlaybackMs + result.finalVideoTimeMs
             result.endedBySwipe = swiped
         }
+        closeWaitingSamples()
         player?.stopPlayback()
         videoView = null
         videoStage = null
@@ -375,7 +562,7 @@ class VideoExperimentView(context: Context) : FrameLayout(context) {
             val technical = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 visibility = GONE
-                addView(label("Captured gaze samples · $totalCaptured", 14f, false).apply { gravity = Gravity.START }, params(3))
+                addView(label("Scheduled observations · $totalCaptured", 14f, false).apply { gravity = Gravity.START }, params(3))
                 addView(label("Inside exact AOIs · ${hitFraction(totalStrict, totalValid)}", 14f, false).apply { gravity = Gravity.START }, params(3))
                 addView(label("Inside tolerant AOIs · ${hitFraction(totalTolerant, totalValid)}", 14f, false).apply { gravity = Gravity.START })
             }
@@ -391,6 +578,7 @@ class VideoExperimentView(context: Context) : FrameLayout(context) {
             results.forEachIndexed { index, result ->
                 addView(resultCard(index, result), params(9))
             }
+            addView(ResearchExport.button(context, sessionId), params(8))
             addView(SessionUpload.button(context, sessionId), params(8))
             addView(button("Return to Home") { onExit?.invoke() }, params(8, 46))
         }
@@ -498,7 +686,7 @@ class VideoExperimentView(context: Context) : FrameLayout(context) {
                 orientation = LinearLayout.VERTICAL
                 visibility = GONE
                 addView(label("Source frames · ${frameCount(video)}", 13f, false).apply { gravity = Gravity.START }, params(3))
-                addView(label("Captured · ${result.capturedGazeSamples} · Valid · ${result.validSamples} · Excluded · $excludedSamples", 13f, false).apply { gravity = Gravity.START }, params(3))
+                addView(label("Scheduled · ${result.capturedGazeSamples} · Valid · ${result.validSamples} · Excluded · $excludedSamples", 13f, false).apply { gravity = Gravity.START }, params(3))
                 addView(label("Inside exact AOIs · ${hitFraction(result.strictHits, result.validSamples)}", 13f, false).apply { gravity = Gravity.START }, params(3))
                 addView(label("Inside tolerant AOIs · ${hitFraction(result.tolerantHits, result.validSamples)}", 13f, false).apply { gravity = Gravity.START }, params(3))
                 addView(label("Mean distance · ${meanDistance.toInt()} px", 13f, false).apply { gravity = Gravity.START })
@@ -555,16 +743,17 @@ class VideoExperimentView(context: Context) : FrameLayout(context) {
     }
 
     private fun dwellMs(videoId: String, labelId: String): Long {
-        val ordered = samples.filter { it.videoId == videoId }.sortedBy { it.trialTimeMs }
-        var total = 0L
-        for (index in 0 until ordered.lastIndex) {
-            val current = ordered[index]
-            val next = ordered[index + 1]
-            if (current.assignedLabelId == labelId && current.playbackPass == next.playbackPass) {
-                total += (next.trialTimeMs - current.trialTimeMs).coerceIn(0L, MAX_DWELL_GAP_MS)
-            }
+        val ordered = (0 until capturedSamples.length()).map { capturedSamples.getJSONObject(it) }
+            .filter { it.getString("videoId") == videoId }
+            .sortedBy { it.getLong("trialTimeMs") }
+        return ordered.zipWithNext().sumOf { (current, next) ->
+            if (current.optBoolean("scored") && next.optBoolean("scored") &&
+                current.optString("assignedLabelId") == labelId &&
+                current.getInt("playbackPass") == next.getInt("playbackPass")) {
+                (next.optLong("captureElapsedMs", next.getLong("trialTimeMs")) -
+                    current.optLong("captureElapsedMs", current.getLong("trialTimeMs"))).coerceIn(0L, MAX_DWELL_GAP_MS)
+            } else 0L
         }
-        return total
     }
 
     private fun formatDwell(ms: Long): String = "%.2f s dwell".format(ms / 1000.0)
@@ -600,6 +789,9 @@ class VideoExperimentView(context: Context) : FrameLayout(context) {
         val exp = experiment ?: return
         val directory = File(context.filesDir, "sessions/$sessionId").apply { mkdirs() }
         val summary = JSONObject().apply {
+            put("schemaVersion", 2)
+            put("samplingIntervalMs", 100)
+            put("sampleCoverage", "fixed_100ms")
             put("sessionId", sessionId)
             put("participantCode", participantCode)
             put("validation", validation)
@@ -629,9 +821,15 @@ class VideoExperimentView(context: Context) : FrameLayout(context) {
                         put("finalVideoTimeMs", result.finalVideoTimeMs)
                         put("endedBySwipe", result.endedBySwipe)
                         put("playbackFailed", result.playbackFailed)
-                        put("capturedGazeSamples", result.capturedGazeSamples)
+                        val observations = (0 until capturedSamples.length()).map { capturedSamples.getJSONObject(it) }
+                            .filter { it.getInt("trialIndex") == index + 1 }
+                        val successful = observations.count { it.optString("inferenceStatus") == "SUCCESS" }
+                        put("scheduledSamples", result.capturedGazeSamples)
+                        put("capturedFrames", observations.count { it.has("captureTimestampNs") })
+                        put("capturedGazeSamples", successful)
+                        put("missingGazeSamples", result.capturedGazeSamples - successful)
                         put("validSamples", result.validSamples)
-                        put("excludedGazeSamples", (result.capturedGazeSamples - result.validSamples).coerceAtLeast(0))
+                        put("excludedGazeSamples", (successful - result.validSamples).coerceAtLeast(0))
                         put("strictHits", result.strictHits)
                         put("strictHitRate", if (result.validSamples == 0) JSONObject.NULL else result.strictHits.toDouble() / result.validSamples)
                         put("tolerantHits", result.tolerantHits)
@@ -661,7 +859,10 @@ class VideoExperimentView(context: Context) : FrameLayout(context) {
                 writer.appendLine("${sample.videoId},${sample.positionMs},${sample.x},${sample.y},${sample.videoX},${sample.videoY},${sample.strictHit},${sample.tolerantHit},${sample.distancePx},\"${sample.matchedAois}\",${sample.assignedLabelId},${sample.trialTimeMs},${sample.playbackPass}")
             }
         }
-        File(directory, "session_summary.json").writeText(summary.toString(2))
+        ResearchExport.write(context, directory, summary, capturedSamples)
+        val temporarySummary = File(directory, "session_summary.json.tmp")
+        temporarySummary.writeText(summary.toString(2))
+        check(temporarySummary.renameTo(File(directory, "session_summary.json"))) { "Cannot finalize test summary" }
     }
 
     private fun videoContentBounds(video: ExperimentVideo): RectF {

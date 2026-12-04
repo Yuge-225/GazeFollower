@@ -58,6 +58,7 @@ android {
     // Keep one canonical copy of the desktop and mobile model/image assets.
     sourceSets["main"].assets.srcDirs(
         "src/main/assets",
+        "../../../web/export-schema",
         "../../../gazefollower/res/model_weights",
         "../../../gazefollower/res/image",
     )

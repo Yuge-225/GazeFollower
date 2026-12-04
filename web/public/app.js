@@ -356,7 +356,12 @@ function trialDetail(bundle, trial) {
   const boxes = bundle.boxes.filter(box => box.trialId === trial.trialId && box.visible);
   const results = [
     ["Source frames", trial.sourceVideoFrames > 0 ? formatNumber(trial.sourceVideoFrames) : "Unavailable"],
-    ["Captured", formatNumber(trial.capturedGazeSamples)], ["Valid", formatNumber(trial.validSamples)],
+    ...(trial.scheduledSamples == null ? [] : [
+      ["Scheduled observations", formatNumber(trial.scheduledSamples)],
+      ["Camera frames selected", formatNumber(trial.capturedFrames)],
+      ["Missing gaze observations", formatNumber(trial.missingGazeSamples)],
+    ]),
+    ["Gaze estimates captured", formatNumber(trial.capturedGazeSamples)], ["Valid", formatNumber(trial.validSamples)],
     ["Excluded", formatNumber(trial.excludedGazeSamples)],
     ["Exact hits", trial.strictHits + " / " + trial.validSamples + " · " + percent(trial.strictHitRate)],
     ["Tolerance hits", trial.tolerantHits + " / " + trial.validSamples + " · " + percent(trial.tolerantHitRate)],

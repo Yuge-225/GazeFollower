@@ -5,6 +5,15 @@ import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.Matrix
+import android.graphics.BitmapFactory
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.os.SystemClock
+import android.os.Handler
+import android.os.Looper
+import java.io.File
+import java.util.concurrent.FutureTask
+import java.util.concurrent.atomic.AtomicBoolean
 import android.os.Bundle
 import android.view.Gravity
 import android.view.View
@@ -34,9 +43,8 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /**
- * Portrait front-camera baseline for the Galaxy A10. ImageAnalysis intentionally
- * keeps only the latest frame so later MediaPipe/MNN inference cannot build up a
- * stale frame queue.
+ * Live preview analyzes the latest camera image. During video tests, selected
+ * 100 ms observations are persisted losslessly and processed in acquisition order.
  */
 class MainActivity : ComponentActivity() {
     private lateinit var previewView: PreviewView
@@ -46,6 +54,11 @@ class MainActivity : ComponentActivity() {
     private lateinit var startCalibrationButton: Button
     private lateinit var videoExperimentView: VideoExperimentView
     private lateinit var analysisExecutor: ExecutorService
+    private val inferenceExecutor = Executors.newSingleThreadExecutor()
+    private val previewPending = AtomicBoolean(false)
+    private val uiHandler = Handler(Looper.getMainLooper())
+    @Volatile private var closing = false
+    private var sensorRealtime = false
     private var faceProcessor: FaceLandmarkerProcessor? = null
     private var gazeEstimator: MnnGazeEstimator? = null
     private var firstFrameTimestampNs = 0L
@@ -83,7 +96,7 @@ class MainActivity : ComponentActivity() {
             calibrationView.onStartVideoExperiment = { validation ->
                 videoExperimentView.start(experiment, presentationMode, participantCode, validation)
             }
-            calibrationView.onVideoGaze = videoExperimentView::onGaze
+
         }
         statusView = TextView(this).apply {
             text = getString(R.string.camera_starting)
@@ -170,6 +183,11 @@ class MainActivity : ComponentActivity() {
                     return@addListener
                 }
 
+                val manager = getSystemService(CameraManager::class.java)
+                sensorRealtime = manager.cameraIdList.map(manager::getCameraCharacteristics).any {
+                    it.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT &&
+                        it.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) == CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
+                }
                 val preview = Preview.Builder().build().also {
                     it.surfaceProvider = previewView.surfaceProvider
                 }
@@ -180,35 +198,88 @@ class MainActivity : ComponentActivity() {
                     .also { analysis ->
                         analysis.setAnalyzer(analysisExecutor) { image ->
                             try {
-                                val bitmap = image.toUprightBitmap()
-                                val detector = faceProcessor ?: FaceLandmarkerProcessor(
-                                    applicationContext,
-                                ).also { faceProcessor = it }
-                                val (frameResult, gazeResult) = detector.useDetection(
-                                    bitmap,
-                                    image.imageInfo.timestamp / 1_000_000L,
-                                ) { result ->
-                                    val gaze = result.geometry?.let { geometry ->
-                                        val estimator = gazeEstimator ?: MnnGazeEstimator(
-                                            applicationContext,
-                                        ).also { gazeEstimator = it }
-                                        estimator.infer(bitmap, geometry)
+                                val arrived = SystemClock.elapsedRealtimeNanos()
+                                val captureNs = if (sensorRealtime) image.imageInfo.timestamp else arrived
+                                val claim = FutureTask {
+                                    videoExperimentView.claimCameraFrame(captureNs,
+                                        if (sensorRealtime) "SENSOR_REALTIME" else "ANALYZER_ARRIVAL")
+                                }
+                                uiHandler.post(claim)
+                                val ticket = claim.get()
+                                if (ticket != null) {
+                                    var bitmap: Bitmap? = null
+                                    var file: File? = null
+                                    try {
+                                        val capturedBitmap = image.toUprightBitmap()
+                                        bitmap = capturedBitmap
+                                        file = File.createTempFile("gaze-frame-", ".png", cacheDir)
+                                        file.outputStream().use { output ->
+                                            check(capturedBitmap.compress(Bitmap.CompressFormat.PNG, 100, output))
+                                        }
+                                        val queuedFile = file
+                                        inferenceExecutor.execute {
+                                            if (closing) { queuedFile.delete(); return@execute }
+                                            var decoded: Bitmap? = null
+                                            try {
+                                                decoded = BitmapFactory.decodeFile(queuedFile.absolutePath)
+                                                    ?: error("Cannot decode saved camera frame")
+                                                val detector = faceProcessor ?: FaceLandmarkerProcessor(applicationContext)
+                                                    .also { faceProcessor = it }
+                                                val (frame, inference) = detector.useDetection(decoded, captureNs / 1_000_000L) { result ->
+                                                    result to result.geometry?.let { geometry ->
+                                                        val estimator = gazeEstimator ?: MnnGazeEstimator(applicationContext)
+                                                            .also { gazeEstimator = it }
+                                                        estimator.infer(decoded, geometry)
+                                                    }
+                                                }
+                                                val prediction = inference?.let { calibrationView.predictVideoFeatures(it.features) }
+                                                val status = when {
+                                                    frame.geometry == null -> "NO_FACE"
+                                                    prediction == null -> "INFERENCE_FAILED"
+                                                    else -> "SUCCESS"
+                                                }
+                                                videoExperimentView.completeCameraFrame(ticket, status, prediction)
+                                            } catch (error: Exception) {
+                                                videoExperimentView.completeCameraFrame(ticket, "INFERENCE_FAILED", null)
+                                            } finally {
+                                                decoded?.recycle()
+                                                queuedFile.delete()
+                                            }
+                                        }
+                                    } catch (error: Exception) {
+                                        file?.delete()
+                                        videoExperimentView.completeCameraFrame(ticket, "FRAME_STORAGE_FAILED", null)
+                                    } finally {
+                                        bitmap?.recycle()
                                     }
-                                    result to gaze
+                                } else if (videoExperimentView.visibility != View.VISIBLE && previewPending.compareAndSet(false, true)) {
+                                    val bitmap = image.toUprightBitmap()
+                                    val frameTimestamp = captureNs
+                                    inferenceExecutor.execute {
+                                        try {
+                                            if (!closing) {
+                                                val detector = faceProcessor ?: FaceLandmarkerProcessor(applicationContext)
+                                                    .also { faceProcessor = it }
+                                                val (frameResult, gazeResult) = detector.useDetection(bitmap, frameTimestamp / 1_000_000L) { result ->
+                                                    result to result.geometry?.let { geometry ->
+                                                        val estimator = gazeEstimator ?: MnnGazeEstimator(applicationContext)
+                                                            .also { gazeEstimator = it }
+                                                        estimator.infer(bitmap, geometry)
+                                                    }
+                                                }
+                                                gazeResult?.let(calibrationView::onGaze)
+                                                updateFrameStats(frameTimestamp, frameResult, gazeResult)
+                                            }
+                                        } catch (error: Exception) {
+                                            statusView.post { statusView.text = error.message ?: "Camera analysis failed" }
+                                        } finally {
+                                            bitmap.recycle()
+                                            previewPending.set(false)
+                                        }
+                                    }
                                 }
-                                gazeResult?.let(calibrationView::onGaze)
-                                updateFrameStats(
-                                    image.imageInfo.timestamp,
-                                    frameResult,
-                                    gazeResult,
-                                )
                             } catch (error: Exception) {
-                                statusView.post {
-                                    statusView.text = getString(
-                                        R.string.face_failed,
-                                        error.message ?: error.javaClass.simpleName,
-                                    )
-                                }
+                                statusView.post { statusView.text = error.message ?: "Camera analysis failed" }
                             } finally {
                                 image.close()
                             }
@@ -284,10 +355,18 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        super.onDestroy()
-        faceProcessor?.close()
-        gazeEstimator?.close()
+        closing = true
         analysisExecutor.shutdown()
-        analysisExecutor.awaitTermination(250, TimeUnit.MILLISECONDS)
+        // Never wait on the UI thread while capture is waiting for its timestamp snapshot.
+        Thread {
+            analysisExecutor.awaitTermination(5, TimeUnit.SECONDS)
+            inferenceExecutor.execute {
+                faceProcessor?.close()
+                gazeEstimator?.close()
+            }
+            inferenceExecutor.shutdown()
+            inferenceExecutor.awaitTermination(30, TimeUnit.SECONDS)
+        }.start()
+        super.onDestroy()
     }
 }

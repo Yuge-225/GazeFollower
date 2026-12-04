@@ -143,7 +143,7 @@ class VideoReplayActivity : VersionUiActivity() {
             if (sample.has("trialIndex") && sample.optInt("trialIndex") != trialIndex) return@mapNotNull null
             val x = sample.optDouble("gazeXVideo")
             val y = sample.optDouble("gazeYVideo")
-            val timestamp = sample.optLong("videoTimeMs", -1)
+            val timestamp = sample.optLong("captureVideoTimeMs", sample.optLong("videoTimeMs", -1))
             if (!x.isFinite() || !y.isFinite() || timestamp < 0) return@mapNotNull null
             sample.optInt("playbackPass", 1) to HeatmapPoint(timestamp, x.toFloat(), y.toFloat())
         }.groupBy({ it.first }, { it.second })
